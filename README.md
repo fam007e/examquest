@@ -14,8 +14,8 @@
 ExamQuest is built using modern web and backend technologies:
 
 * **Frontend**: React 19, Vite 7 (Rolldown compiler), Tailwind CSS v4, Framer Motion, and Lucide React.
-* **Backend**: FastAPI (Python 3.10+), Uvicorn, BeautifulSoup4, and Brotli compression.
-* **Scraper & CLI**: Asynchronous HTTP client, User-Agent rotation, rate-limiting, and `PyPDF2` / `pdfmerger.sh` for PDF utilities.
+* **Backend**: FastAPI (Python 3.10+), Uvicorn, BeautifulSoup4, and Brotli (response decoding).
+* **Scraper & CLI**: Asynchronous HTTP client, User-Agent rotation, rate-limiting, and `pypdf` / `pdfmerger.sh` for PDF utilities.
 
 ---
 
@@ -26,7 +26,7 @@ ExamQuest is built using modern web and backend technologies:
 - **Lucide Icons**: Specialized visual markers for major subjects (Physics, Chemistry, Mathematics, etc.).
 - **Context-Aware Search**: Fast searching by subject name or code, plus direct search for papers, years, and mark schemes.
 - **Favorites**: Star frequently used subjects for quick access.
-- **Mass Download & Merge**: Download multiple papers simultaneously and merge them into a single PDF.
+- **Mass Download & Merge**: Merge everything listed (up to 50 papers, oldest first) or one paper number at a time into a single PDF.
 
 ### Command Line Interface (Legacy CLI)
 - A standalone command-line downloader for advanced users.
@@ -77,10 +77,36 @@ The fastest way to run the application is with the integrated runner script:
 
 ---
 
+## Configuration
+
+All settings are optional.
+
+| Variable | Where | Default | Purpose |
+|----------|-------|---------|---------|
+| `EXAMQUEST_CORS_ORIGINS` | backend | `http://localhost:5173,http://127.0.0.1:5173` | Origins allowed to call the API from a browser |
+| `EXAMQUEST_HOST` | backend | `127.0.0.1` | Bind address when running `backend/main.py` directly |
+| `EXAMQUEST_CACHE_FILE` | backend | `subject_cache.json` | Subject cache location |
+| `EXAMQUEST_CACHE_TTL` | backend | `86400` | Subject cache lifetime in seconds |
+| `VITE_API_BASE` | frontend | `http://localhost:8000` | Backend URL (see `frontend/.env.example`) |
+
+---
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+pytest                      # backend tests (no network needed)
+pylint $(git ls-files '*.py')
+cd frontend && npm ci && npm run lint
+```
+
+---
+
 ## Project Structure
 
 - `/backend`: FastAPI service handling the scraper logic and PDF processing.
 - `/frontend`: React dashboard compiled with Vite 7 and Tailwind CSS v4.
+- `/tests`: pytest suite for the scraper logic and the API.
 - `o_and_a_lv_qp_sdl.py`: The original standalone CLI script.
 - `run_app.py`: The unified automation runner.
 
