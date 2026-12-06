@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import axios from 'axios';
 import {
     Search,
@@ -23,7 +23,64 @@ import {
 import { motion, AnimatePresence } from 'framer-motion';
 import { getSubjectIcon } from './components/SubjectIcons';
 
-const API_BASE = 'http://localhost:8000';
+// Override with VITE_API_BASE (see frontend/.env.example) when the backend is not on localhost.
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
+// Keep in sync with MAX_MERGE_PAPERS in backend/main.py
+const MAX_MERGE_PAPERS = 50;
+const SERIES_ORDER = { m: 0, s: 1, w: 2 };
+
+// Oldest first by exam year, then Feb/Mar < May/Jun < Oct/Nov, then by name.
+const comparePapers = (a, b) => {
+    const ma = a.name.match(/_([msw])(\d{2})_/i);
+    const mb = b.name.match(/_([msw])(\d{2})_/i);
+    if (ma && mb) {
+        const byYear = Number(ma[2]) - Number(mb[2]);
+        if (byYear) return byYear;
+        const bySeries = SERIES_ORDER[ma[1].toLowerCase()] - SERIES_ORDER[mb[1].toLowerCase()];
+        if (bySeries) return bySeries;
+    }
+    return a.name.localeCompare(b.name, undefined, { numeric: true });
+};
+
+const groupRank = (type) => {
+    const i = ['qp', 'ms'].indexOf(type);
+    return i === -1 ? 99 : i;
+};
+
+const loadFavorites = () => {
+    try {
+        const parsed = JSON.parse(localStorage.getItem('exam_favorites') || '[]');
+        return Array.isArray(parsed) ? parsed : [];
+    } catch {
+        return []; // corrupt or unavailable storage must not take the whole app down
+    }
+};
+
+// Turns an axios error into a message for the user. Blob responses (downloads) carry
+// their JSON error body as a Blob, so it has to be read asynchronously.
+const describeError = async (err, fallback) => {
+    if (!err.response) return 'Cannot reach the ExamQuest backend. Is it running?';
+    let data = err.response.data;
+    if (data instanceof Blob) {
+        try {
+            data = JSON.parse(await data.text());
+        } catch {
+            data = null;
+        }
+    }
+    return typeof data?.detail === 'string' ? data.detail : fallback;
+};
+
+const saveBlob = (blob, fileName) => {
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => window.URL.revokeObjectURL(url), 10000);
+};
 
 const SkeletonCard = () => (
     <div className="card animate-shimmer">
@@ -45,14 +102,20 @@ function App() {
     const [selectedLevel, setSelectedLevel] = useState(null);
     const [subjects, setSubjects] = useState([]);
     const [searchQuery, setSearchQuery] = useState('');
-    const [loading, setLoading] = useState(false);
+    const [subjectsLoading, setSubjectsLoading] = useState(false);
+    const [papersLoading, setPapersLoading] = useState(false);
+    const [merging, setMerging] = useState(false);
+    const [error, setError] = useState(null);
     const [selectedSubject, setSelectedSubject] = useState(null);
     const [papers, setPapers] = useState([]);
     const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-    const [favorites, setFavorites] = useState(() => {
-        const saved = localStorage.getItem('exam_favorites');
-        return saved ? JSON.parse(saved) : [];
-    });
+    const [favorites, setFavorites] = useState(loadFavorites);
+
+    // Request counters: a response is applied only if no newer request has started since,
+    // so quickly switching board/level/subject can never show stale results.
+    const boardReq = useRef(0);
+    const subjectsReq = useRef(0);
+    const papersReq = useRef(0);
 
     useEffect(() => {
         fetchBoards();
@@ -60,7 +123,11 @@ function App() {
     }, []);
 
     useEffect(() => {
-        localStorage.setItem('exam_favorites', JSON.stringify(favorites));
+        try {
+            localStorage.setItem('exam_favorites', JSON.stringify(favorites));
+        } catch {
+            // storage full or unavailable: bookmarks just won't persist
+        }
     }, [favorites]);
 
     const fetchBoards = async () => {
@@ -71,48 +138,61 @@ function App() {
                 handleBoardSelect(res.data[0]);
             }
         } catch (err) {
-            console.error("Failed to fetch boards", err);
+            setError(await describeError(err, 'Failed to load examination boards.'));
         }
     };
 
     const handleBoardSelect = async (board) => {
+        const id = ++boardReq.current;
         setSelectedBoard(board);
         setSelectedSubject(null);
         setPapers([]);
         setSearchQuery(''); // Reset search when changing boards
-        setLoading(true);
         setMobileMenuOpen(false);
+        setError(null);
         try {
             const res = await axios.get(`${API_BASE}/levels/${board.id}`);
+            if (id !== boardReq.current) return;
             setLevels(res.data);
             setSelectedLevel(res.data[0]);
             fetchSubjects(board, res.data[0]);
-        } catch {
-            setLoading(false);
+        } catch (err) {
+            if (id !== boardReq.current) return;
+            setError(await describeError(err, 'Failed to load levels.'));
         }
     };
 
-    const fetchSubjects = async (board, level) => {
-        setLoading(true);
+    const fetchSubjects = async (board, level, { keepSubject = false } = {}) => {
+        const id = ++subjectsReq.current;
+        setSubjectsLoading(true);
         setSubjects([]);
-        setSelectedSubject(null);
+        if (!keepSubject) setSelectedSubject(null);
         setSearchQuery(''); // Reset search when changing levels
+        setError(null);
         try {
             const res = await axios.get(`${API_BASE}/subjects`, {
                 params: { source: board.source, board: board.board, level: level }
             });
+            if (id !== subjectsReq.current) return;
             setSubjects(res.data);
         } catch (err) {
-            console.error(err);
+            if (id !== subjectsReq.current) return;
+            // 404 just means "nothing found" and is shown by the empty state
+            if (err.response?.status !== 404) {
+                setError(await describeError(err, 'Failed to load subjects.'));
+            }
         } finally {
-            setLoading(false);
+            if (id === subjectsReq.current) setSubjectsLoading(false);
         }
     };
 
     const fetchPapers = async (subject, boardOverride = null) => {
+        const id = ++papersReq.current;
         setSelectedSubject(subject);
         setSearchQuery(''); // Reset search when viewing a specific subject
-        setLoading(true);
+        setPapers([]);
+        setPapersLoading(true);
+        setError(null);
         try {
             const board = boardOverride || selectedBoard;
             const res = await axios.get(`${API_BASE}/papers`, {
@@ -122,11 +202,38 @@ function App() {
                     source: board.source
                 }
             });
+            if (id !== papersReq.current) return;
             setPapers(res.data);
         } catch (err) {
-            console.error(err);
+            if (id !== papersReq.current) return;
+            if (err.response?.status !== 404) {
+                setError(await describeError(err, 'Failed to load papers.'));
+            }
         } finally {
-            setLoading(false);
+            if (id === papersReq.current) setPapersLoading(false);
+        }
+    };
+
+    const handleLevelSelect = (level) => {
+        setSelectedLevel(level);
+        setSelectedSubject(null);
+        setPapers([]);
+        fetchSubjects(selectedBoard, level);
+    };
+
+    const openBookmark = async (fav) => {
+        setSelectedBoard(fav.board);
+        setSelectedLevel(fav.level);
+        setMobileMenuOpen(false);
+        fetchPapers(fav, fav.board);
+        // Load the matching subject list too, so "back" shows this board/level and not
+        // whatever was open before the bookmark was clicked.
+        fetchSubjects(fav.board, fav.level, { keepSubject: true });
+        try {
+            const res = await axios.get(`${API_BASE}/levels/${fav.board.id}`);
+            setLevels(res.data);
+        } catch (err) {
+            console.error("Failed to sync levels on bookmark click", err);
         }
     };
 
@@ -140,34 +247,41 @@ function App() {
         }
     };
 
-    const downloadPaper = (paper) => {
-        const url = `${API_BASE}/download?url=${encodeURIComponent(paper.url)}&filename=${encodeURIComponent(paper.name)}`;
-        window.location.href = url;
+    const downloadPaper = async (paper) => {
+        setError(null);
+        try {
+            const res = await axios.get(`${API_BASE}/download`, {
+                params: { url: paper.url, filename: paper.name },
+                responseType: 'blob'
+            });
+            saveBlob(res.data, paper.name);
+        } catch (err) {
+            setError(await describeError(err, `Failed to download ${paper.name}.`));
+        }
     };
 
-    const downloadMerged = async (customPapers = null, customName = null) => {
-        const papersToMerge = customPapers || papers.slice(0, 10);
-        if (papersToMerge.length === 0) return;
+    const downloadMerged = async (papersToMerge, fileName) => {
+        if (papersToMerge.length === 0 || merging) return;
+        if (papersToMerge.length > MAX_MERGE_PAPERS) {
+            setError(
+                `Too many papers to merge at once (${papersToMerge.length}, max ${MAX_MERGE_PAPERS}). ` +
+                'Narrow the list with the search box first.'
+            );
+            return;
+        }
 
-        setLoading(true);
-        const fileName = customName || `${selectedSubject.name}_merged.pdf`;
+        setMerging(true);
+        setError(null);
         try {
             const res = await axios.post(`${API_BASE}/merge`, {
-                papers: papersToMerge,
+                papers: papersToMerge.map(({ name, url }) => ({ name, url })),
                 output_name: fileName
             }, { responseType: 'blob' });
-
-            const url = window.URL.createObjectURL(new Blob([res.data]));
-            const link = document.createElement('a');
-            link.href = url;
-            link.setAttribute('download', fileName);
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
+            saveBlob(res.data, fileName);
         } catch (err) {
-            console.error("Failed to merge", err);
+            setError(await describeError(err, 'Failed to merge papers.'));
         } finally {
-            setLoading(false);
+            setMerging(false);
         }
     };
 
@@ -175,10 +289,12 @@ function App() {
         s.name.toLowerCase().includes(searchQuery.toLowerCase())
     );
 
-    const filteredPapers = papers.filter(p =>
-        p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.type.toLowerCase().includes(searchQuery.toLowerCase())
-    );
+    const filteredPapers = useMemo(() => {
+        const q = searchQuery.toLowerCase();
+        return papers
+            .filter(p => p.name.toLowerCase().includes(q) || p.type.toLowerCase().includes(q))
+            .sort(comparePapers);
+    }, [papers, searchQuery]);
 
     const groupedPapers = useMemo(() => {
         const groups = {};
@@ -188,7 +304,10 @@ function App() {
             if (!groups[baseType]) groups[baseType] = { name: baseType === 'qp' ? 'Question Papers' : baseType === 'ms' ? 'Mark Schemes' : 'Other resources', papers: [] };
             groups[baseType].papers.push(p);
         });
-        return groups;
+        // Stable section order: question papers, mark schemes, everything else
+        return Object.fromEntries(
+            Object.entries(groups).sort(([a], [b]) => groupRank(a) - groupRank(b))
+        );
     }, [filteredPapers]);
 
     const paperSpecificGroups = useMemo(() => {
@@ -303,21 +422,7 @@ function App() {
                                 {favorites.map(fav => (
                                     <button
                                         key={fav.url}
-                                        onClick={async () => {
-                                            setSelectedBoard(fav.board);
-                                            setSelectedLevel(fav.level);
-                                            setMobileMenuOpen(false);
-                                            // Fetch papers immediately
-                                            fetchPapers(fav, fav.board);
-
-                                            // Also fetch the correct levels/subjects for this board update the sidebar/header
-                                            try {
-                                                const res = await axios.get(`${API_BASE}/levels/${fav.board.id}`);
-                                                setLevels(res.data);
-                                            } catch (err) {
-                                                console.error("Failed to sync levels on bookmark click", err);
-                                            }
-                                        }}
+                                        onClick={() => openBookmark(fav)}
                                         className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl bg-white/5 border border-white/5 hover:border-accent-amber/30 hover:bg-accent-amber/5 transition-all text-xs text-left group"
                                     >
                                         <div className="w-7 h-7 bg-accent-amber/10 rounded-lg flex items-center justify-center group-hover:bg-accent-amber/20 text-accent-amber shrink-0">
@@ -391,12 +496,7 @@ function App() {
                         {levels.map(level => (
                             <button
                                 key={level}
-                                onClick={() => {
-                                    setSelectedLevel(level);
-                                    setSelectedSubject(null);
-                                    setPapers([]);
-                                    fetchSubjects(selectedBoard, level);
-                                }}
+                                onClick={() => handleLevelSelect(level)}
                                 className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all duration-300 whitespace-nowrap ${selectedLevel === level
                                     ? 'bg-primary/20 text-primary border border-primary/30 shadow-glow-sm'
                                     : 'bg-dark-card border border-dark-border text-gray-500 hover:border-white/20 hover:text-gray-300'
@@ -413,12 +513,7 @@ function App() {
                     {levels.map(level => (
                         <button
                             key={level}
-                            onClick={() => {
-                                setSelectedLevel(level);
-                                setSelectedSubject(null);
-                                setPapers([]);
-                                fetchSubjects(selectedBoard, level);
-                            }}
+                            onClick={() => handleLevelSelect(level)}
                             className={`px-4 py-2 rounded-lg text-xs font-bold shrink-0 transition-all ${selectedLevel === level
                                 ? 'bg-primary text-white'
                                 : 'bg-white/5 text-gray-500'
@@ -431,6 +526,21 @@ function App() {
 
                 {/* Scrollable Content Area */}
                 <div className="flex-1 overflow-y-auto p-6 lg:p-10 custom-scrollbar">
+                    {error && (
+                        <div
+                            role="alert"
+                            className="mb-6 flex items-start justify-between gap-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300"
+                        >
+                            <span>{error}</span>
+                            <button
+                                onClick={() => setError(null)}
+                                className="shrink-0 text-red-300 hover:text-white"
+                                aria-label="Dismiss error"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+                    )}
                     <AnimatePresence mode="wait">
                         {!selectedSubject ? (
                             <motion.div
@@ -454,7 +564,7 @@ function App() {
 
                                 {/* Subject Grid */}
                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
-                                    {loading ? (
+                                    {subjectsLoading ? (
                                         Array.from({ length: 8 }).map((_, i) => <SkeletonCard key={i} />)
                                     ) : filteredSubjects.length > 0 ? (
                                         filteredSubjects.map((subject, idx) => {
@@ -466,7 +576,7 @@ function App() {
                                                     initial={{ opacity: 0, scale: 0.9 }}
                                                     animate={{ opacity: 1, scale: 1 }}
                                                     transition={{ delay: idx * 0.02 }}
-                                                    key={subject.name}
+                                                    key={subject.url}
                                                     onClick={() => fetchPapers(subject)}
                                                     className={`card-interactive relative group min-h-[180px] flex flex-col justify-between subject-${category}`}
                                                 >
@@ -557,10 +667,11 @@ function App() {
                                                     <Sparkles size={14} className="text-accent-amber" />
                                                     <span className="text-[10px] uppercase font-bold tracking-wider text-accent-amber">Smart Merge</span>
                                                 </div>
-                                                {Object.entries(paperSpecificGroups).sort().map(([num, list]) => (
+                                                {Object.entries(paperSpecificGroups).sort(([a], [b]) => Number(a) - Number(b)).map(([num, list]) => (
                                                     <button
                                                         key={num}
                                                         onClick={() => downloadMerged(list, `${selectedSubject.name}_Paper_${num}_Merged.pdf`)}
+                                                        disabled={merging}
                                                         className="px-3 py-1.5 bg-white/5 hover:bg-accent-amber/20 rounded-xl text-[10px] font-bold transition-all border border-white/5 hover:border-accent-amber/30 group"
                                                     >
                                                         Paper {num} <span className="text-gray-500 group-hover:text-accent-amber/70 font-normal ml-1">({list.length})</span>
@@ -569,17 +680,17 @@ function App() {
                                             </div>
                                         )}
                                         <button
-                                            onClick={() => downloadMerged()}
-                                            disabled={loading || papers.length === 0}
+                                            onClick={() => downloadMerged(filteredPapers, `${selectedSubject.name}_merged.pdf`)}
+                                            disabled={merging || papersLoading || filteredPapers.length === 0}
                                             className="btn-primary py-3.5 px-6 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
                                         >
-                                            <Download size={18} />
-                                            <span>Download All Merged</span>
+                                            {merging ? <Loader2 className="animate-spin" size={18} /> : <Download size={18} />}
+                                            <span>{merging ? 'Merging...' : `Merge all (${filteredPapers.length})`}</span>
                                         </button>
                                     </div>
                                 </div>
 
-                                {loading ? (
+                                {papersLoading ? (
                                     <div className="py-24 flex flex-col items-center gap-4">
                                         <Loader2 className="animate-spin text-primary" size={48} />
                                         <p className="text-gray-500 font-medium animate-pulse">Loading exam papers...</p>
