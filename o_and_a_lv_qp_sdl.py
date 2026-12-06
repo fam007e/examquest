@@ -6,6 +6,7 @@ and organizes them into directories based on the exam board and subject.
 """
 import os
 import asyncio
+import shutil
 import aiohttp
 from backend.scraper_service import ExamScraperService
 
@@ -50,7 +51,8 @@ def get_exam_level(exam_board):
 
 def print_subjects_in_columns(subjects):
     """Print the available subjects in multiple columns."""
-    terminal_width = os.get_terminal_size().columns
+    # shutil falls back to 80 columns instead of raising when output is piped
+    terminal_width = shutil.get_terminal_size().columns
     max_width = max(len(f"{i}. {subject}") for i, subject in enumerate(subjects, 1))
     num_columns = max(1, terminal_width // (max_width + 2))
     subject_list = [f"{i}. {subject}" for i, subject in enumerate(subjects, 1)]
@@ -89,11 +91,13 @@ async def download_pdf_to_dir(session, url, filename, subject_dir, exam_board):
         subdir = service.categorize_pdf(filename, exam_board)
         dir_path = os.path.join(subject_dir, subdir)
         os.makedirs(dir_path, exist_ok=True)
-        final_path = os.path.join(dir_path, filename)
-        os.replace(temp_path, final_path)
+        # File names come from scraped pages: never let them escape the target directory
+        final_path = os.path.join(dir_path, os.path.basename(filename))
+        shutil.move(temp_path, final_path)
         print(f"Downloaded: {filename}")
         return True
-    except (IOError, OSError) as e:
+    except (IOError, OSError, RuntimeError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        # One bad file must not abort the rest of the batch
         print(f"Error downloading {filename}: {e}")
         return False
 
