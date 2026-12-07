@@ -36,6 +36,14 @@ def test_categorize_caie(service, filename, expected):
     ("June 2019 Items Booklet.pdf", "misc"),
     ("Terms and Forms.pdf", "misc"),
     ("Paper 1 Examiners Report.pdf", "misc"),
+    # Real xtremepapers names (seen on the 2024 Jun Physics Mark-scheme page)
+    ("4ph1-1p-rms-20240822.pdf", "ms_1"),
+    ("4ph1-1pr-rms-20240822.pdf", "ms_1"),
+    ("4ph1-2p-rms-20240822.pdf", "ms_2"),
+    ("4ph1-2pr-rms-20240822.pdf", "ms_2"),
+    ("4ph1-1p-que-20240515.pdf", "qp_1"),
+    ("4ph1-2pr-que-20240515.pdf", "qp_2"),
+    ("4ph1-1p-pef-20240822.pdf", "misc"),
 ])
 def test_categorize_edexcel(service, filename, expected):
     assert service.categorize_pdf(filename, "Edexcel") == expected

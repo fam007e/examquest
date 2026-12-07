@@ -453,25 +453,41 @@ class ExamScraperService:
 
         return result
 
-    @staticmethod
-    def _categorize_edexcel(filename_lower: str) -> str:
+    # Edexcel code names seen on xtremepapers: "4ph1-1p-rms-20240822.pdf" is a mark scheme
+    # ("rms"), "pef" is the examiner report. Older/other files use words instead
+    # ("Paper 1 Mark Scheme.pdf").
+    _EDEXCEL_MS_TOKENS = frozenset({'rms', 'ms', 'msc'})
+    _EDEXCEL_QP_TOKENS = frozenset({'que'})
+    _EDEXCEL_MISC_TOKENS = frozenset({'pef', 'er'})
+
+    @classmethod
+    def _categorize_edexcel(cls, filename_lower: str) -> str:
         """Classify an Edexcel file name (already lower-cased).
 
-        Mark schemes are detected before paper numbers so that
-        "Paper 1 Mark Scheme" is not mistaken for a question paper, and "ms" only
-        counts as a standalone token (it used to match "items", "terms", ...).
+        Matching is token based, so "ms" no longer matches inside "items" or "terms",
+        while code names such as "rms" are recognised. Mark schemes are checked
+        before paper numbers so "Paper 1 Mark Scheme" is not taken for a question paper.
         """
-        if 'examiner' in filename_lower or 'report' in filename_lower:
+        tokens = set(re.split(r'[^a-z0-9]+', filename_lower))
+
+        if 'examiner' in filename_lower or 'report' in filename_lower \
+                or tokens & cls._EDEXCEL_MISC_TOKENS:
             return 'misc'
 
         paper_match = re.search(r'paper[ _-]?(\d)', filename_lower)
+        if not paper_match:
+            # Code-style names carry the paper as "1p", "1pr", "2p", "2pr"
+            for token in re.split(r'[^a-z0-9]+', filename_lower):
+                paper_match = re.fullmatch(r'(\d)(?:pr?|r)', token)
+                if paper_match:
+                    break
         paper_num = paper_match.group(1) if paper_match else ""
 
-        if re.search(r'mark[ _-]?scheme|(?<![a-z])ms(?![a-z])', filename_lower):
+        if re.search(r'mark[ _-]?scheme', filename_lower) or tokens & cls._EDEXCEL_MS_TOKENS:
             return f'ms_{paper_num}' if paper_num else 'ms'
         if paper_num:
             return f'qp_{paper_num}'
-        if 'question' in filename_lower:
+        if 'question' in filename_lower or tokens & cls._EDEXCEL_QP_TOKENS:
             return 'qp'
         return 'misc'
 
