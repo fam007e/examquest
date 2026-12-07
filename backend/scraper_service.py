@@ -8,17 +8,29 @@ import re
 import asyncio
 import random
 import hashlib
+import logging
+import time
+import uuid
+from contextlib import asynccontextmanager, suppress
 from typing import Dict, List
-from urllib.parse import urljoin, urlparse
+import posixpath
+from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
 from pypdf import PdfWriter
 
+logger = logging.getLogger(__name__)
+
 class ExamScraperService:
     """Service to handle scraping operations for different exam boards and sources."""
 
     BASE_URL = 'https://papers.xtremepape.rs/'
+
+    MAX_REDIRECTS = 5
+    MAX_PDF_BYTES = 100 * 1024 * 1024  # refuse anything larger than 100 MB
+    MAX_CRAWL_DEPTH = 6  # recursion limit for pastpapers.co folder crawling
+    REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 
     USER_AGENTS = [
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -93,7 +105,7 @@ class ExamScraperService:
 
         return headers
 
-    def _get_safe_url(self, url: str) -> str:
+    def get_safe_url(self, url: str) -> str:
         """Strictly validate and reconstruct the URL from trusted constants."""
         # Use a more flexible check for papacambridge to handle varied subdomains or paths
         trusted_map = {
@@ -114,7 +126,7 @@ class ExamScraperService:
 
     def _is_trusted_url(self, url: str) -> bool:
         """Verify if the URL belongs to a trusted scraping domain strictly."""
-        return bool(self._get_safe_url(url))
+        return bool(self.get_safe_url(url))
 
     def get_safe_path(self, filename: str) -> str:
         """Ensure the path is strictly within the temp_downloads directory."""
@@ -131,71 +143,130 @@ class ExamScraperService:
 
         return target_path
 
+    @asynccontextmanager
+    async def _trusted_get(self, session: aiohttp.ClientSession, url: str,
+                           headers: Dict[str, str], timeout: aiohttp.ClientTimeout):
+        """GET a trusted URL, following redirects manually.
+
+        aiohttp's automatic redirect handling would happily follow a redirect from an
+        allowlisted host to any other host. Every hop is re-validated here instead.
+        """
+        current = url
+        for _ in range(self.MAX_REDIRECTS + 1):
+            async with session.get(current, headers=headers, timeout=timeout,
+                                   allow_redirects=False) as response:
+                location = response.headers.get('Location')
+                if response.status in self.REDIRECT_STATUSES and location:
+                    next_url = self.get_safe_url(urljoin(current, location))
+                    if not next_url:
+                        raise RuntimeError(f"Redirect to untrusted host blocked: {location}")
+                    current = next_url
+                    continue
+                yield response
+                return
+        raise RuntimeError(f"Too many redirects for {url}")
+
     async def _fetch_html(self, session: aiohttp.ClientSession, url: str,
                           referer: str = None) -> str:
         """Wrapper for aiohttp GET requests with semaphore and jitter."""
-        safe_url = self._get_safe_url(url)
+        safe_url = self.get_safe_url(url)
         if not safe_url:
-            print(f"Untrusted URL blocked: {url}")
+            logger.warning("Untrusted URL blocked: %s", url)
             return ""
+
+        google = 'https://www.google.com/'
+        if not referer:
+            # Use the URL's parent as referer if not provided
+            referer = urljoin(url, '.')
+        referers = [referer] if referer == google else [referer, google]
 
         async with self.semaphore:
             # Random jitter between 0.5 and 2.0 seconds for better human-like behavior
             await asyncio.sleep(self._rand.uniform(0.5, 2.0))
+            timeout = aiohttp.ClientTimeout(total=20)
 
             try:
-                # Use the URL's parent or base domain as referer if not provided
-                if not referer:
-                    referer = urljoin(url, '.')
+                for attempt, ref in enumerate(referers):
+                    if attempt:
+                        await asyncio.sleep(1)
+                    async with self._trusted_get(session, safe_url,
+                                                 self._get_headers(safe_url, ref),
+                                                 timeout) as response:
+                        if response.status == 200:
+                            return await response.text()
+                        logger.warning("Failed to fetch %s: status %s", url, response.status)
+                        if response.status != 403:
+                            return ""
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as e:
+                logger.warning("Request error for %s: %s", url, e)
+        return ""
 
-                timeout = aiohttp.ClientTimeout(total=20)
-                async with session.get(safe_url, headers=self._get_headers(safe_url, referer),
-                                     timeout=timeout) as response:
-                    if response.status == 200:
-                        return await response.text()
-                    if response.status == 403:
-                        print(f"Access Denied (403) for {url}. Might be Cloudflare challenge.")
-                        # Try a fallback with no referer at all or different domain
-                        if referer != 'https://www.google.com/':
-                            await asyncio.sleep(1)
-                            headers = self._get_headers(safe_url, 'https://www.google.com/')
-                            async with session.get(safe_url, headers=headers,
-                                                 timeout=timeout) as retry_res:
-                                if retry_res.status == 200:
-                                    return await retry_res.text()
+    # Folder names on xtremepapers that differ from the level names this app shows
+    XTREMEPAPERS_LEVEL_DIRS = {('CAIE', 'A Level'): 'AS and A Level'}
 
-                    print(f"Failed to fetch {url}: Status {response.status}")
-                    return ""
-            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-                print(f"Request error for {url}: {e}")
-                return ""
+    @staticmethod
+    def _dirpath_of(url: str) -> str:
+        """Normalised directory of an xtremepapers listing URL, e.g. 'CAIE/IGCSE'.
+
+        Works for ``index.php?dirpath=./CAIE/IGCSE/&order=0``; the site root is ''.
+        """
+        raw = (parse_qs(urlparse(url).query).get('dirpath') or [''])[0]
+        if raw.startswith('./'):
+            raw = raw[2:]
+        return raw.strip().strip('/')
+
+    def _parse_xtremepapers_listing(self, soup: BeautifulSoup, page_url: str):
+        """Return ({folder name: url}, {pdf name: url}) for the entries of one listing page.
+
+        Deliberately independent of the page's CSS classes and label formatting (the site
+        has been redesigned before): a folder is any link whose ``dirpath`` is exactly one
+        level below this page, and a file is any .pdf link stored directly in this
+        directory. Breadcrumbs, board tabs, "Parent folder" and promo badges point
+        elsewhere and are therefore ignored.
+        """
+        here = self._dirpath_of(page_url)
+        prefix = f'{here}/' if here else ''
+        folders, files = {}, {}
+
+        for link in soup.find_all('a', href=True):
+            url = self.get_safe_url(urljoin(page_url, link['href']))
+            if not url:
+                continue
+            parsed = urlparse(url)
+
+            if 'dirpath=' in parsed.query:
+                there = self._dirpath_of(url)
+                rest = there[len(prefix):] if there.startswith(prefix) else ''
+                if rest and '/' not in rest:
+                    folders.setdefault(rest.strip('[]'), url)
+            elif parsed.path.lower().endswith('.pdf'):
+                path = unquote(parsed.path)
+                if posixpath.dirname(path).strip('/') == here:
+                    files.setdefault(posixpath.basename(path), url)
+
+        return folders, files
 
     async def get_xtremepapers_subjects(self, session: aiohttp.ClientSession,
                                         exam_board: str,
                                         exam_level: str) -> Dict[str, str]:
         """Fetch subjects for the selected exam board and level from xtremepapers."""
-        level_for_url = exam_level.replace(' ', '+')
-        url = f'{self.BASE_URL}index.php?dirpath=./{exam_board}/{level_for_url}/&order=0'
+        level_dir = self.XTREMEPAPERS_LEVEL_DIRS.get((exam_board, exam_level), exam_level)
+        url = (f'{self.BASE_URL}index.php?dirpath='
+               f'./{quote_plus(exam_board)}/{quote_plus(level_dir)}/&order=0')
 
         html = await self._fetch_html(session, url)
         if not html:
             return {}
 
-        soup = BeautifulSoup(html, 'html.parser')
-        subject_links = soup.find_all('a', class_='directory')
-
-        subjects = {}
-        for link in subject_links:
-            subject_name = link.text.strip('[]')
-            if subject_name != '..':
-                subjects[subject_name] = urljoin(self.BASE_URL, link['href'])
-        return subjects
+        folders, _ = self._parse_xtremepapers_listing(BeautifulSoup(html, 'html.parser'), url)
+        return folders
 
     async def get_papacambridge_subjects(self, session: aiohttp.ClientSession,
                                          exam_level: str) -> Dict[str, str]:
         """Fetch subjects from papacambridge."""
         level_map = {
             'O Level': 'o-level',
+            'A Level': 'as-and-a-level',
             'AS and A Level': 'as-and-a-level',
             'IGCSE': 'igcse'
         }
@@ -248,16 +319,7 @@ class ExamScraperService:
         if exam_board == 'Edexcel':
             return await self._get_edexcel_pdfs(session, subject_url)
 
-        html = await self._fetch_html(session, subject_url)
-        if not html:
-            return {}
-
-        soup = BeautifulSoup(html, 'html.parser')
-        pdf_links = soup.find_all('a', class_='file', href=re.compile(r'\.pdf$'))
-        return {
-            link.text.strip(): urljoin(self.BASE_URL, link['href'])
-            for link in pdf_links
-        }
+        return await self._get_pdfs_from_xtremepapers_page(session, subject_url)
 
     async def _get_edexcel_pdfs(self, session: aiohttp.ClientSession,
                                 subject_url: str) -> Dict[str, str]:
@@ -266,48 +328,40 @@ class ExamScraperService:
         if not html:
             return {}
 
-        soup = BeautifulSoup(html, 'html.parser')
-        year_links = soup.find_all('a', class_='directory')
+        sessions, files = self._parse_xtremepapers_listing(
+            BeautifulSoup(html, 'html.parser'), subject_url)
 
-        tasks = []
-        for year_link in year_links:
-            if year_link.text.strip('[]') != '..':
-                year_url = urljoin(self.BASE_URL, year_link['href'])
-                tasks.append(
-                    self._get_edexcel_year_details(session, year_url)
-                )
+        results = await asyncio.gather(*(
+            self._get_edexcel_year_details(session, year_url)
+            for year_url in sessions.values()
+        ))
 
-        results = await asyncio.gather(*tasks)
-
-        all_pdfs = {}
+        all_pdfs = dict(files)
         for r in results:
             all_pdfs.update(r)
         return all_pdfs
 
+    # Edexcel session folders hold these subfolders; examiner reports are not downloaded.
+    EDEXCEL_WANTED_FOLDERS = frozenset({'question-paper', 'mark-scheme'})
+
     async def _get_edexcel_year_details(self, session: aiohttp.ClientSession,
                                         year_url: str) -> Dict[str, str]:
-        """Helper to fetch PDFs from an Edexcel year and its subdirectories."""
-        pdfs = await self._get_pdfs_from_xtremepapers_page(session, year_url)
-
-        # Check for qp/ms subdirs
+        """Helper to fetch PDFs from an Edexcel session folder and its subfolders."""
         html = await self._fetch_html(session, year_url)
         if not html:
-            return pdfs
+            return {}
 
-        soup = BeautifulSoup(html, 'html.parser')
-        sub_tasks = []
-        for sub_dir_name in ['[Question-paper]', '[Mark-scheme]']:
-            sub_link = soup.find('a', class_='directory', string=sub_dir_name)
-            if sub_link:
-                sub_url = urljoin(self.BASE_URL, sub_link['href'])
-                sub_tasks.append(
-                    self._get_pdfs_from_xtremepapers_page(session, sub_url)
-                )
+        folders, pdfs = self._parse_xtremepapers_listing(
+            BeautifulSoup(html, 'html.parser'), year_url)
 
+        sub_tasks = [
+            self._get_pdfs_from_xtremepapers_page(session, sub_url)
+            for name, sub_url in folders.items()
+            if name.lower() in self.EDEXCEL_WANTED_FOLDERS
+        ]
         if sub_tasks:
-            sub_results = await asyncio.gather(*sub_tasks)
-            for sr in sub_results:
-                pdfs.update(sr)
+            for sub_pdfs in await asyncio.gather(*sub_tasks):
+                pdfs.update(sub_pdfs)
 
         return pdfs
 
@@ -317,13 +371,8 @@ class ExamScraperService:
         html = await self._fetch_html(session, url)
         if not html:
             return {}
-
-        soup = BeautifulSoup(html, 'html.parser')
-        pdf_links = soup.find_all('a', class_='file', href=re.compile(r'\.pdf$'))
-        return {
-            link.text.strip(): urljoin(self.BASE_URL, link['href'])
-            for link in pdf_links
-        }
+        _, files = self._parse_xtremepapers_listing(BeautifulSoup(html, 'html.parser'), url)
+        return files
 
     async def _get_papacambridge_pdfs(self, session: aiohttp.ClientSession,
                                       subject_url: str) -> Dict[str, str]:
@@ -425,55 +474,138 @@ class ExamScraperService:
                 result = f'qp_{paper_num}' if paper_num else 'qp'
 
         elif exam_board == 'Edexcel':
-            if re.search(r'Paper[ ]?1[PpRr]?', filename, re.IGNORECASE):
-                result = 'qp_1'
-            elif re.search(r'Paper[ ]?2[PpRr]?', filename, re.IGNORECASE):
-                result = 'qp_2'
-            elif 'question' in filename_lower:
-                result = 'qp'
-            elif 'mark' in filename_lower or 'ms' in filename_lower:
-                result = 'ms'
+            result = self._categorize_edexcel(filename_lower)
 
         return result
 
+    # Edexcel code names seen on xtremepapers: "4ph1-1p-rms-20240822.pdf" is a mark scheme
+    # ("rms"), "pef" is the examiner report. Older/other files use words instead
+    # ("Paper 1 Mark Scheme.pdf").
+    _EDEXCEL_MS_TOKENS = frozenset({'rms', 'ms', 'msc'})
+    _EDEXCEL_QP_TOKENS = frozenset({'que'})
+    _EDEXCEL_MISC_TOKENS = frozenset({'pef', 'er'})
+
+    @classmethod
+    def _categorize_edexcel(cls, filename_lower: str) -> str:
+        """Classify an Edexcel file name (already lower-cased).
+
+        Matching is token based, so "ms" no longer matches inside "items" or "terms",
+        while code names such as "rms" are recognised. Mark schemes are checked
+        before paper numbers so "Paper 1 Mark Scheme" is not taken for a question paper.
+        """
+        tokens = set(re.split(r'[^a-z0-9]+', filename_lower))
+
+        if 'examiner' in filename_lower or 'report' in filename_lower \
+                or tokens & cls._EDEXCEL_MISC_TOKENS:
+            return 'misc'
+
+        # "Paper 1" (older files) or "Unit1(WAC11)" (A Level files)
+        paper_match = re.search(r'(?:paper|unit)[ _-]?(\d)', filename_lower)
+        if not paper_match:
+            # Code-style names carry the paper as "1p", "1pr", "2p", "2pr"
+            for token in re.split(r'[^a-z0-9]+', filename_lower):
+                paper_match = re.fullmatch(r'(\d)(?:pr?|r)', token)
+                if paper_match:
+                    break
+        paper_num = paper_match.group(1) if paper_match else ""
+
+        if re.search(r'mark[ _-]?scheme', filename_lower) or tokens & cls._EDEXCEL_MS_TOKENS:
+            return f'ms_{paper_num}' if paper_num else 'ms'
+        if paper_num:
+            return f'qp_{paper_num}'
+        if 'question' in filename_lower or tokens & cls._EDEXCEL_QP_TOKENS:
+            return 'qp'
+        return 'misc'
+
+    @staticmethod
+    def _is_valid_cached_pdf(path: str) -> bool:
+        """True if a previously downloaded file exists and is non-empty."""
+        try:
+            return os.path.getsize(path) > 0
+        except OSError:
+            return False
+
     async def download_paper(self, session: aiohttp.ClientSession, url: str, filename: str) -> str:
-        """Download a paper securely using a hash for the local path."""
-        safe_url = self._get_safe_url(url)
+        """Download a paper securely using a hash for the local path.
+
+        Files are cached by URL hash, validated to be PDFs, size-capped and written
+        atomically (temp file + rename) so concurrent requests never see partial data.
+        """
+        safe_url = self.get_safe_url(url)
         if not safe_url:
             raise RuntimeError(f"Untrusted URL blocked: {url}")
 
         # Opaque filename from URL hash to break path injection data flow
         url_hash = hashlib.sha256(safe_url.encode()).hexdigest()
         path = self.get_safe_path(f"{url_hash}.pdf")
+        if self._is_valid_cached_pdf(path):
+            return path
 
-        async with self.semaphore:
-            timeout = aiohttp.ClientTimeout(total=60)
-            async with session.get(safe_url, headers=self._get_headers(safe_url),
-                                 timeout=timeout) as response:
-                if response.status == 200:
-                    with open(path, 'wb') as f:
+        tmp_path = self.get_safe_path(f"{url_hash}.{uuid.uuid4().hex}.part")
+        try:
+            async with self.semaphore:
+                timeout = aiohttp.ClientTimeout(total=60)
+                async with self._trusted_get(session, safe_url,
+                                             self._get_headers(safe_url), timeout) as response:
+                    if response.status != 200:
+                        raise RuntimeError(
+                            f"Failed to download {filename}: Status {response.status}")
+
+                    written = 0
+                    with open(tmp_path, 'wb') as f:
                         async for chunk in response.content.iter_chunked(8192):
+                            if written == 0 and b'%PDF' not in chunk[:1024]:
+                                raise RuntimeError(
+                                    f"{filename} is not a PDF (blocked or changed upstream?)")
+                            written += len(chunk)
+                            if written > self.MAX_PDF_BYTES:
+                                raise RuntimeError(f"{filename} exceeds the size limit")
                             f.write(chunk)
-                    return path
 
-                raise RuntimeError(f"Failed to download {filename}: Status {response.status}")
+            if written == 0:
+                raise RuntimeError(f"{filename} was empty")
+            os.replace(tmp_path, path)
+            return path
+        finally:
+            with suppress(OSError):
+                os.remove(tmp_path)
 
     def merge_pdfs(self, file_paths: List[str], output_path: str):
         """Merge multiple PDFs into one securely."""
         # Ensure output path is safe
         safe_output_path = self.get_safe_path(os.path.basename(output_path))
         merger = PdfWriter()
-
         base_dir = os.path.abspath('temp_downloads')
-        for pdf in file_paths:
-            # Strong sanitization for CodeQL: only use basename
-            safe_pdf_path = os.path.join(base_dir, os.path.basename(pdf))
-            if os.path.exists(safe_pdf_path):
-                merger.append(safe_pdf_path)
 
-        with open(safe_output_path, 'wb') as f:
-            merger.write(f)
-        merger.close()
+        try:
+            for pdf in file_paths:
+                # Only ever read from inside the downloads directory
+                safe_pdf_path = os.path.join(base_dir, os.path.basename(pdf))
+                if os.path.exists(safe_pdf_path):
+                    merger.append(safe_pdf_path)
+
+            with open(safe_output_path, 'wb') as f:
+                merger.write(f)
+        finally:
+            merger.close()
+
+    def purge_old_downloads(self, max_age_seconds: int) -> int:
+        """Delete cached downloads/merges older than max_age_seconds. Returns count removed."""
+        base_dir = os.path.abspath('temp_downloads')
+        if not os.path.isdir(base_dir):
+            return 0
+
+        removed = 0
+        cutoff = time.time() - max_age_seconds
+        with os.scandir(base_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file() and entry.stat().st_mtime < cutoff:
+                        os.remove(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+        return removed
 
     async def get_pastpapers_co_subjects(self, session: aiohttp.ClientSession,
                                          exam_level: str) -> Dict[str, str]:
@@ -493,15 +625,19 @@ class ExamScraperService:
         entries = self._extract_nextjs_data(html)
         subjects = {}
         for entry in entries:
-            if entry.get('isDir'):
-                name = entry.get('name')
-                rel_path = entry.get('relPath')
+            name = entry.get('name')
+            rel_path = entry.get('relPath')
+            if entry.get('isDir') and name and rel_path:
                 subjects[name] = f'https://pastpapers.co/caie/{rel_path}'
         return subjects
 
     async def _get_pastpapers_co_pdfs(self, session: aiohttp.ClientSession,
-                                     subject_url: str) -> Dict[str, str]:
+                                      subject_url: str, depth: int = 0) -> Dict[str, str]:
         """Recursively fetch PDF links from pastpapers.co folders."""
+        if depth > self.MAX_CRAWL_DEPTH:
+            logger.warning("Crawl depth limit reached at %s", subject_url)
+            return {}
+
         html = await self._fetch_html(session, subject_url)
         if not html:
             return {}
@@ -513,9 +649,11 @@ class ExamScraperService:
         for entry in entries:
             name = entry.get('name')
             rel_path = entry.get('relPath')
+            if not name or not rel_path:
+                continue
             if entry.get('isDir'):
                 sub_url = f'https://pastpapers.co/caie/{rel_path}'
-                tasks.append(self._get_pastpapers_co_pdfs(session, sub_url))
+                tasks.append(self._get_pastpapers_co_pdfs(session, sub_url, depth + 1))
             elif name.lower().endswith('.pdf'):
                 pdfs[name] = f'https://pastpapers.co/caie/{rel_path}'
 

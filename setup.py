@@ -17,9 +17,10 @@ setup(
     author="Faisal Ahmed Moshiur",
     author_email="faisalmoshiur+gitpy@gmail.com",
     license="MIT",
-    packages=find_packages(),
+    packages=find_packages(include=["backend", "backend.*"]),
+    # The console script below imports this top-level module, so it must be shipped too
+    py_modules=["o_and_a_lv_qp_sdl"],
     install_requires=[
-        "requests>=2.32.3",
         "beautifulsoup4>=4.13.0",
         "aiohttp>=3.13.4",
         "brotli>=1.2.0",
@@ -27,7 +28,6 @@ setup(
         "uvicorn>=0.35.0",
         "pypdf>=6.7.5",
         "python-multipart>=0.0.22",
-        "urllib3>=2.6.3",
     ],
     entry_points={
         "console_scripts": [
