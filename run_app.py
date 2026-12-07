@@ -60,9 +60,9 @@ def setup_venv():
     created = not os.path.exists(VENV_DIR)
     if created:
         print("🛠️  Creating virtual environment (.venv)...")
-        subprocess.run(
+        subprocess.run(  # nosec B603 # nosemgrep
             [sys.executable, "-m", "venv", VENV_DIR], check=True
-        )  # nosec
+        )
 
     digest = file_digest("requirements.txt")
     if not created and read_stamp(REQUIREMENTS_STAMP) == digest:
@@ -70,9 +70,9 @@ def setup_venv():
         return
 
     print("📦  Installing Python dependencies...")
-    subprocess.run(
+    subprocess.run(  # nosec B603 # nosemgrep
         [get_python_executable(), "-m", "pip", "install", "-r", "requirements.txt"], check=True
-    )  # nosec
+    )
     write_stamp(REQUIREMENTS_STAMP, digest)
 
 
@@ -84,7 +84,7 @@ def setup_frontend():
         return
 
     print("📦 Installing frontend dependencies...")
-    subprocess.run([NPM, "install"], cwd="frontend", check=True)  # nosec
+    subprocess.run([NPM, "install"], cwd="frontend", check=True)  # nosec B603 # nosemgrep
     write_stamp(NPM_STAMP, digest)
 
 
@@ -93,11 +93,11 @@ def build_node_env():
     node_env = os.environ.copy()
     try:
         # Feature-detect: only add the flag if this Node accepts it
-        res = subprocess.run(
+        res = subprocess.run(  # nosec B603 # nosemgrep
             ["node", "--disable-warning=DEP0205", "-v"],
             capture_output=True,
             check=False
-        )  # nosec
+        )
         if res.returncode == 0:
             node_opts = node_env.get("NODE_OPTIONS", "")
             node_env["NODE_OPTIONS"] = f"{node_opts} --disable-warning=DEP0205".strip()
@@ -129,10 +129,10 @@ def stop_process(proc):
         return
     if IS_WINDOWS:
         # npm.cmd spawns node as a child; terminate() would leave it holding the port
-        subprocess.run(
+        subprocess.run(  # nosec B603 # nosemgrep
             ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
             check=False, capture_output=True
-        )  # nosec
+        )
     else:
         proc.terminate()
     try:
@@ -159,13 +159,17 @@ def run_app():
     try:
         # 1. Start the Backend (bound to localhost only)
         print("🚀 Starting Backend (FastAPI)...")
+        # The command is a fixed argument list (no shell) and the interpreter path is built
+        # from the constant VENV_DIR, so no external input reaches this call.
+        if not os.path.isfile(python_exe):
+            raise RuntimeError(f"Virtual environment interpreter not found: {python_exe}")
         # We do not pipe stdout/stderr to avoid buffer saturation issues on Windows.
         # Logs will flow naturally to the console.
         # pylint: disable=consider-using-with
-        backend_proc = subprocess.Popen(
+        backend_proc = subprocess.Popen(  # nosec B603 # nosemgrep
             [python_exe, "-m", "uvicorn", "main:app", "--app-dir", "backend",
              "--host", "127.0.0.1", "--port", "8000"]
-        )  # nosec
+        )
 
         # 2. Wait for the backend to actually answer requests
         wait_for_backend(backend_proc)
@@ -174,11 +178,11 @@ def run_app():
         setup_frontend()
         print("💻 Starting Frontend (Vite)...")
         # pylint: disable=consider-using-with
-        frontend_proc = subprocess.Popen(
+        frontend_proc = subprocess.Popen(  # nosec B603 # nosemgrep
             [NPM, "run", "dev"],
             cwd="frontend",
             env=build_node_env()
-        )  # nosec
+        )
 
         print("\n" + "="*40)
         print("✅ Application is running!")
